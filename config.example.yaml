@@ -20,6 +20,12 @@ envoy:
   # Use "restart" if envoy has no ExecReload handler (default).
   # Use "reload"  if ExecReload is configured in the service file.
   restart_command: restart
+  # Optional: path to the envoy binary.
+  # Default: PATH, then /usr/local/bin, /usr/bin, /opt/envoy, then ExecStart of envoy.service.
+  # binary: /usr/local/bin/envoy
+  # Optional: settings for install_envoy.py (apt.envoyproxy.io)
+  # install:
+  #   apt_codename: bookworm   # override if your release is not yet in the envoy repo
   upstream:
     address: 10.196.18.121
     port: 30080

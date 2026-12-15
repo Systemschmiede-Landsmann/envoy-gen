@@ -32,6 +32,8 @@ from common import (
     le_active,
     get_cert_paths,
     collect_cert_checks,
+    find_envoy_binary,
+    get_envoy_version,
 )
 
 
@@ -268,22 +270,21 @@ def check_certificates(cfg: dict) -> bool:
     return ok
 
 
-def validate_envoy_binary(output_path: str) -> None:
-    """
-    Run 'envoy --mode validate' against the generated config file.
-    Skipped if the envoy binary is not found in PATH.
-    """
-    envoy_bin = None
-    for path in os.environ.get('PATH', '').split(':'):
-        candidate = os.path.join(path, 'envoy')
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            envoy_bin = candidate
-            break
+def require_envoy_binary(cfg: dict) -> str:
+    """Return the envoy binary path or abort with a clear error."""
+    binary, source = find_envoy_binary(cfg)
+    if not binary:
+        print(f"[ERROR] envoy binary not found ({source}). "
+              "Install it with: sudo python3 install_envoy.py (or set envoy.binary in config.yaml). "
+              "envoy.yaml was NOT written.", file=sys.stderr)
+        sys.exit(1)
+    version = get_envoy_version(binary) or 'unknown version'
+    print(f"[+] envoy binary: {binary} ({version}, via {source})")
+    return binary
 
-    if not envoy_bin:
-        print("[~] envoy binary not found in PATH — skipping config validation")
-        return
 
+def validate_envoy_binary(envoy_bin: str, output_path: str) -> None:
+    """Run 'envoy --mode validate' against the generated config file."""
     print(f"[+] Validating config with: {envoy_bin}")
     result = subprocess.run(
         [envoy_bin, '--mode', 'validate', '-c', output_path],
@@ -383,6 +384,11 @@ def main():
     # Validate config
     validate_config(cfg, bootstrap=args.bootstrap)
 
+    # --validate / --reload need envoy — check before anything is written
+    envoy_bin = None
+    if (args.validate or args.reload) and not args.dry_run:
+        envoy_bin = require_envoy_binary(cfg)
+
     # Verify certificate files (full mode only — bootstrap runs without certificates)
     if not args.bootstrap and not args.skip_cert_check:
         cert_ok = check_certificates(cfg)
@@ -420,8 +426,8 @@ def main():
         print("[i]   5. sudo systemctl restart envoy")
 
     # Optional: validate via envoy binary
-    if args.validate or args.reload:
-        validate_envoy_binary(output_path)
+    if envoy_bin:
+        validate_envoy_binary(envoy_bin, output_path)
 
     # Optional: apply config via systemctl
     if args.reload:

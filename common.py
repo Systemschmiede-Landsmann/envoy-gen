@@ -262,6 +262,75 @@ def collect_cert_checks(cfg: dict, hosts: list) -> list:
 
 
 # ============================================================
+# Envoy binary detection
+# ============================================================
+
+# Searched in addition to PATH (sudo may use a reduced PATH)
+ENVOY_FALLBACK_DIRS = ['/usr/local/bin', '/usr/bin', '/usr/sbin', '/opt/envoy/bin', '/opt/envoy']
+
+
+def _is_executable(path: str) -> bool:
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def get_unit_envoy_binary(unit: str = 'envoy') -> str | None:
+    """Return the binary from ExecStart of the systemd unit, or None."""
+    if not shutil.which('systemctl'):
+        return None
+    try:
+        result = subprocess.run(
+            ['systemctl', 'show', unit, '--property=ExecStart', '--value'],
+            capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for token in result.stdout.replace(';', ' ').split():
+        if token.startswith('path='):
+            return token[len('path='):]
+    return None
+
+
+def find_envoy_binary(cfg: dict | None = None) -> tuple[str | None, str]:
+    """
+    Locate the envoy binary.
+    Order: envoy.binary from config > PATH > fallback dirs > systemd ExecStart.
+    Returns (path or None, source description).
+    """
+    configured = ((cfg or {}).get('envoy') or {}).get('binary')
+    if configured:
+        if os.path.isabs(configured):
+            return (configured, 'config (envoy.binary)') if _is_executable(configured) else (None, f'config (envoy.binary: {configured} not executable)')
+        found = shutil.which(configured)
+        return (found, 'config (envoy.binary)') if found else (None, f'config (envoy.binary: {configured} not in PATH)')
+
+    found = shutil.which('envoy')
+    if found:
+        return found, 'PATH'
+    for d in ENVOY_FALLBACK_DIRS:
+        candidate = os.path.join(d, 'envoy')
+        if _is_executable(candidate):
+            return candidate, f'fallback dir {d}'
+    unit_bin = get_unit_envoy_binary()
+    if _is_executable(unit_bin):
+        return unit_bin, 'systemd ExecStart'
+    return None, 'searched PATH, ' + ', '.join(ENVOY_FALLBACK_DIRS) + ' and ExecStart of envoy.service'
+
+
+def get_envoy_version(binary: str) -> str | None:
+    """Return the version string reported by 'envoy --version', or None."""
+    try:
+        result = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = (result.stdout or result.stderr).strip()
+    # e.g. "envoy  version: 1d4f.../1.35.3/Clean/RELEASE/BoringSSL"
+    for part in out.split('/'):
+        if part.count('.') == 2 and part.replace('.', '').isdigit():
+            return part
+    return out.splitlines()[-1] if out else None
+
+
+# ============================================================
 # Config file hint
 # ============================================================
 

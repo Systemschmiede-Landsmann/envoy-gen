@@ -8,6 +8,7 @@ Checks performed:
   - Required system binaries present (certbot, python3, systemctl)
   - Required Python modules available (jinja2, yaml)
   - config.yaml readable and valid
+  - Envoy binary installed (version, matches systemd ExecStart)
   - Envoy service exists and is running
   - Port 80 is bound and listening
   - Port 443 is bound and listening
@@ -39,6 +40,9 @@ from common import (
     le_active,
     get_cert_paths,
     collect_cert_checks,
+    find_envoy_binary,
+    get_envoy_version,
+    get_unit_envoy_binary,
 )
 
 
@@ -257,6 +261,23 @@ def check_config(cfg: dict) -> None:
         record(FAIL, "config", f"certificates.mode must be 'shared' or 'per_host', got: '{cert_mode}'")
 
 
+def check_envoy_binary(cfg: dict | None) -> None:
+    """Check that the envoy binary is installed and matches the systemd unit."""
+    binary, source = find_envoy_binary(cfg)
+    if not binary:
+        record(FAIL, "envoy", f"envoy binary not found ({source}) — install with: sudo python3 install_envoy.py (or set envoy.binary in config.yaml)")
+        return
+    version = get_envoy_version(binary)
+    if version:
+        record(PASS, "envoy", f"envoy binary found at: {binary} (via {source}), version {version}")
+    else:
+        record(WARN, "envoy", f"envoy binary found at: {binary} (via {source}), but 'envoy --version' failed")
+
+    unit_bin = get_unit_envoy_binary()
+    if unit_bin and os.path.realpath(unit_bin) != os.path.realpath(binary):
+        record(WARN, "envoy", f"envoy.service runs {unit_bin}, but checks use {binary} — set envoy.binary: {unit_bin}")
+
+
 def check_envoy_service() -> None:
     """Check that the envoy systemd service exists and is active."""
     result = subprocess.run(
@@ -468,6 +489,7 @@ def main():
     if cfg is None:
         check_binaries()
         check_python_modules()
+        check_envoy_binary(None)
         print("\n[FAIL] Cannot continue without a valid config file.")
         sys.exit(1)
 
@@ -476,6 +498,7 @@ def main():
     check_python_modules()
 
     check_config(cfg)
+    check_envoy_binary(cfg)
     check_envoy_service()
     check_ports(cfg)
     check_directories(cfg)

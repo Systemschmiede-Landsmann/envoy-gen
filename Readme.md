@@ -16,6 +16,7 @@ envoy-gen/
 ├── acme.py                          # Issues and renews Let's Encrypt certificates
 ├── common.py                        # Shared helpers (certificate selection, paths, checks)
 ├── preflight.py                     # Checks all requirements before cert issuance
+├── install_envoy.py                 # Installs envoy via apt and sets up the systemd unit
 └── templates/
     ├── envoy.yaml.j2                # Full config template (HTTP + TLS)
     └── envoy.bootstrap.yaml.j2     # Bootstrap template (HTTP only, no TLS)
@@ -45,7 +46,7 @@ Envoy runs **outside** the Kubernetes cluster as a bare systemd service. It hand
 
 - Debian/Ubuntu Linux
 - Python 3.11+
-- Envoy proxy installed as a systemd service
+- Envoy proxy installed as a systemd service (or use `install_envoy.py`, see below)
 - Public DNS pointing to this host for all configured domains
 
 ```bash
@@ -65,6 +66,44 @@ nano config.yaml
 ```
 
 Because the file is untracked, `git pull` never overwrites or conflicts with it.
+
+### Install Envoy
+
+`install_envoy.py` installs Envoy from the official apt repository (`apt.envoyproxy.io`) and writes a systemd unit that starts Envoy with `envoy.config_output` from `config.yaml`.
+
+```bash
+sudo python3 install_envoy.py --dry-run   # show what would be done
+sudo python3 install_envoy.py
+```
+
+| Step | Details |
+|---|---|
+| Repository key | `/etc/apt/keyrings/envoy-keyring.gpg` |
+| Repository | `/etc/apt/sources.list.d/envoy.list` (codename from `/etc/os-release`) |
+| Package | `apt-get install envoy` |
+| systemd unit | `/etc/systemd/system/envoy.service` — only written if none exists |
+| Service | enabled; started only if the envoy config already exists |
+
+Options:
+
+- `--force-unit` replaces an existing unit (e.g. one created by an Open-Xchange deployment). The old unit is kept as `envoy.service.bak-<timestamp>`.
+- `--no-unit` installs only the package.
+- If your release is not yet available in the Envoy repository, set a compatible codename in `config.yaml`:
+
+```yaml
+envoy:
+  install:
+    apt_codename: bookworm
+```
+
+Updates then come with the regular system updates. A running Envoy keeps the old binary until it is restarted:
+
+```bash
+sudo apt update && sudo apt upgrade
+sudo systemctl restart envoy
+```
+
+**Migrating from a downloaded binary:** if Envoy was installed by another deployment (for example a binary in `/usr/local/bin/envoy`), run `install_envoy.py --force-unit`, check the service, then remove the old binary. Check the backed-up unit for extra start options (log path, concurrency, ...) and add them to the new unit if needed. `preflight.py` warns if the unit runs a different binary than the one found in `PATH`.
 
 
 ### First deployment (no certificates yet)
@@ -114,6 +153,7 @@ envoy:
   service_user: root
   config_output: /usr/local/etc/envoy/envoy.yaml
   restart_command: restart        # "restart" or "reload"
+  # binary: /usr/local/bin/envoy  # optional, auto-detected if omitted
   upstream:
     address: 10.0.0.1
     port: 30080
@@ -177,6 +217,9 @@ hosts:
 | `letsencrypt.all_hosts` | `true` = all enabled hosts get a cert / `false` = per-host control |
 | `envoy.http_protocol_options` | Enable if an upstream proxy downgrades requests to HTTP/1.0 |
 | `envoy.restart_command` | `restart` if Envoy has no `ExecReload` handler (most setups) |
+| `envoy.binary` | Optional path to the envoy binary. Auto-detected otherwise: `PATH`, `/usr/local/bin`, `/usr/bin`, `/usr/sbin`, `/opt/envoy`, then `ExecStart` of `envoy.service` |
+
+`generate.py --validate` and `--reload` require the envoy binary. If it cannot be found, the run aborts before `envoy.yaml` is written.
 
 ## Scripts
 
@@ -246,7 +289,7 @@ sudo python3 preflight.py
 sudo python3 preflight.py --skip-dns
 ```
 
-Checks: required binaries, Python modules, config validity, Envoy service status, ports 80/443, directory permissions, DNS resolution, ACME challenge route reachability, renewal hook installation.
+Checks: required binaries, Python modules, config validity, Envoy binary (location, version, matches `ExecStart` of `envoy.service`), Envoy service status, ports 80/443, directory permissions, DNS resolution, ACME challenge route reachability, renewal hook installation.
 
 ## Keycloak (Open-Xchange login)
 
@@ -351,6 +394,7 @@ An error aborts the run and `envoy.yaml` is **not** written, so a broken certifi
 ```bash
 cd /opt/envoy-gen
 git pull
+sudo apt update && sudo apt upgrade   # updates envoy (apt installation)
 sudo python3 acme.py --install-hook   # rewrites the renewal hooks (Let's Encrypt only)
 sudo python3 generate.py --reload     # regenerate envoy.yaml and restart Envoy
 ```
