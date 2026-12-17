@@ -283,13 +283,14 @@ Issues Let's Encrypt certificates with `certbot certonly --webroot`, copies them
 | *(none)* | Issue/renew; server from `letsencrypt.staging` |
 | `--staging` / `--production` | Override `letsencrypt.staging` |
 | `--expand` | Add new domains to an existing certificate |
+| `--force-renewal` | Renew even if the certificate is not yet due |
 | `--install-hook` | Install the certbot renewal hooks (below) |
 | `--deploy-only` | Copy certificates and restart Envoy, do not run certbot (used by the deploy hook) |
 | `--dry-run` | certbot dry run, no files copied |
 | `--no-reload` | Do not restart Envoy |
 | `--no-webroot-server` | Do not start the built-in webroot server (if another server already serves `webroot_dir`) |
 
-In staging mode certificates are issued but never copied to `cert_dir` and Envoy is not restarted.
+In staging mode certificates are issued but never copied to `cert_dir` and Envoy is not restarted. A later `--production` run detects the staging certificate (via `/etc/letsencrypt/renewal/<domain>.conf` or the certificate issuer) and replaces it with `--force-renewal`. A staging certificate is never deployed to Envoy — neither by `acme.py` nor by the deploy hook.
 
 **Renewal hooks** (`--install-hook`):
 
@@ -441,7 +442,7 @@ Add a `hosts` entry, then `sudo python3 acme.py` (Let's Encrypt) or copy its fil
 ### Force a renewal
 
 ```bash
-sudo certbot renew --force-renewal       # deploy hook copies the files and restarts Envoy
+sudo python3 acme.py --force-renewal
 ```
 
 ## Troubleshooting
@@ -461,7 +462,6 @@ sudo certbot renew --force-renewal       # deploy hook copies the files and rest
 
 ## Known limitations
 
-- **Staging → production:** certbot uses `--keep-until-expiring`, so a valid staging certificate blocks the switch to production ("not yet due for renewal"). Remove the staging certificate first: `sudo certbot delete --cert-name <first domain>`.
 - **Certificate lineage name:** `acme.py` expects the certificate in `/etc/letsencrypt/live/<first domain of the host>/`. If certbot created a lineage with a suffix (`<domain>-0001`), delete the old lineage or rename it accordingly.
 - **Upstream protocol:** Envoy always speaks plain HTTP/1.1 to the upstreams.
 - **`install_envoy.py`** supports Debian/Ubuntu only. Whether the apt package ships its own systemd unit is detected at install time; the unit in `/etc/systemd/system` takes precedence.

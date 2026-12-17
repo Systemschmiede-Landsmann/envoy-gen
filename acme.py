@@ -16,6 +16,10 @@ Flags:
   --install-hook  Install certbot pre/post/deploy hooks for automatic renewal
   --staging       Override config and force use of LE staging server
   --production    Override config and force use of LE production server
+  --force-renewal Renew certificates even if they are not yet due
+
+A staging certificate is replaced automatically when running in production
+mode, and is never copied into the envoy cert directory.
 """
 
 import yaml
@@ -41,6 +45,8 @@ DEPLOY_HOOK_NAME = 'envoy-deploy.sh'
 PRE_HOOK_NAME    = 'start-webroot.sh'
 POST_HOOK_NAME   = 'stop-webroot.sh'
 LE_STAGING_URL   = 'https://acme-staging-v02.api.letsencrypt.org/directory'
+LE_RENEWAL_DIR   = '/etc/letsencrypt/renewal'
+LE_LIVE_DIR      = '/etc/letsencrypt/live'
 WEBROOT_PID_FILE = '/tmp/certbot-webroot.pid'
 
 
@@ -118,8 +124,36 @@ def stop_webroot_server(proc: subprocess.Popen) -> None:
             proc.kill()
 
 
+def lineage_is_staging(cert_name: str) -> bool:
+    """True if an existing certbot lineage was issued by the LE staging server."""
+    conf = os.path.join(LE_RENEWAL_DIR, f"{cert_name}.conf")
+    try:
+        with open(conf) as f:
+            for line in f:
+                key, _, value = line.partition('=')
+                if key.strip() == 'server':
+                    return 'acme-staging' in value
+    except OSError:
+        pass
+    # fall back to the certificate itself
+    return cert_is_staging(os.path.join(LE_LIVE_DIR, cert_name, 'fullchain.pem'))
+
+
+def cert_is_staging(cert_file: str) -> bool:
+    """True if the certificate issuer is a Let's Encrypt staging CA."""
+    if not os.path.isfile(cert_file):
+        return False
+    try:
+        result = subprocess.run(['openssl', 'x509', '-in', cert_file, '-noout', '-issuer'],
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return 'STAGING' in result.stdout.upper()
+
+
 def issue_certificate(host: dict, cfg: dict, dry_run: bool = False,
-                      expand: bool = False, staging: bool = False) -> bool:
+                      expand: bool = False, staging: bool = False,
+                      force_renewal: bool = False) -> bool:
     """Run certbot to issue or renew a certificate for a single host."""
     le_cfg      = cfg['letsencrypt']
     webroot_dir = le_cfg['webroot_dir']
@@ -138,6 +172,17 @@ def issue_certificate(host: dict, cfg: dict, dry_run: bool = False,
 
     if staging:
         cmd += ['--server', LE_STAGING_URL]
+
+    # production run over an existing staging lineage: certbot would keep the
+    # staging cert ("not yet due for renewal"), so force a new one
+    primary_domain = domains[0]
+    replace_staging = not staging and lineage_is_staging(primary_domain)
+    if replace_staging:
+        print(f"[~] Existing certificate '{primary_domain}' is a STAGING certificate — replacing it with a production certificate")
+    if replace_staging or force_renewal:
+        cmd = [c for c in cmd if c != '--keep-until-expiring']
+        cmd += ['--force-renewal', '--cert-name', primary_domain]
+
     if expand:
         cmd.append('--expand')
     for domain in domains:
@@ -151,6 +196,8 @@ def issue_certificate(host: dict, cfg: dict, dry_run: bool = False,
         flags.append('staging')
     if expand:
         flags.append('expand')
+    if force_renewal:
+        flags.append('force-renewal')
     if dry_run:
         flags.append('dry-run')
     flag_note = f" ({', '.join(flags)})" if flags else ""
@@ -176,7 +223,7 @@ def issue_certificate(host: dict, cfg: dict, dry_run: bool = False,
 
 
 def deploy_certificate(host: dict, cfg: dict, dry_run: bool = False,
-                       staging: bool = False) -> None:
+                       staging: bool = False) -> bool:
     """
     Copy the issued Let's Encrypt certificate files into the envoy cert directory.
     Uses the primary domain (first in list) as the certbot certificate name.
@@ -185,13 +232,13 @@ def deploy_certificate(host: dict, cfg: dict, dry_run: bool = False,
     """
     if staging:
         primary_domain = host['domains'][0]
-        le_live = f"/etc/letsencrypt/live/{primary_domain}"
+        le_live = os.path.join(LE_LIVE_DIR, primary_domain)
         print(f"[i] Staging mode — skipping certificate deployment to envoy cert_dir")
         print(f"[i] Staging cert stored at: {le_live}")
-        return
+        return True
 
     primary_domain = host['domains'][0]
-    le_live        = f"/etc/letsencrypt/live/{primary_domain}"
+    le_live        = os.path.join(LE_LIVE_DIR, primary_domain)
     src_fullchain  = os.path.join(le_live, 'fullchain.pem')
     src_privkey    = os.path.join(le_live, 'privkey.pem')
 
@@ -203,17 +250,23 @@ def deploy_certificate(host: dict, cfg: dict, dry_run: bool = False,
 
     if dry_run:
         print(f"[~] Dry-run mode — skipping file copy")
-        return
+        return True
 
     if not os.path.exists(src_fullchain) or not os.path.exists(src_privkey):
         print(f"[ERROR] Certificate source files not found in: {le_live}", file=sys.stderr)
-        return
+        return False
+
+    if cert_is_staging(src_fullchain):
+        print(f"[ERROR] {src_fullchain} is a STAGING certificate — not deploying it to envoy", file=sys.stderr)
+        print(f"[HINT] Run: sudo python3 acme.py --production", file=sys.stderr)
+        return False
 
     for dst in (dst_fullchain, dst_privkey):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.copy2(src_fullchain, dst_fullchain)
     shutil.copy2(src_privkey,   dst_privkey)
     print(f"[+] Certificate files deployed for: {host['name']}")
+    return True
 
 
 def deploy_only(cfg: dict, dry_run: bool = False) -> None:
@@ -228,7 +281,8 @@ def deploy_only(cfg: dict, dry_run: bool = False) -> None:
 
     failed = []
     for host in le_hosts:
-        deploy_certificate(host, cfg, dry_run=dry_run, staging=False)
+        if not deploy_certificate(host, cfg, dry_run=dry_run, staging=False):
+            failed.append(host['name'])
 
     if not failed:
         apply_envoy_config(cfg, dry_run=dry_run)
@@ -359,6 +413,7 @@ def main():
         help='Force use of LE production server'
     )
 
+    parser.add_argument('--force-renewal',    action='store_true', help='Renew certificates even if they are not yet due')
     parser.add_argument('--dry-run',          action='store_true', help='Show what would be done without changes')
     parser.add_argument('--no-reload',        action='store_true', help='Skip envoy restart after deployment')
     parser.add_argument('--no-webroot-server',action='store_true', help='Do not start the built-in webroot server')
@@ -431,11 +486,10 @@ def main():
                 host, cfg,
                 dry_run=args.dry_run,
                 expand=args.expand,
-                staging=use_staging
+                staging=use_staging,
+                force_renewal=args.force_renewal
             )
-            if success:
-                deploy_certificate(host, cfg, dry_run=args.dry_run, staging=use_staging)
-            else:
+            if not success or not deploy_certificate(host, cfg, dry_run=args.dry_run, staging=use_staging):
                 failed_hosts.append(host['name'])
     finally:
         if webroot_proc:
@@ -444,7 +498,7 @@ def main():
     if not failed_hosts and not args.no_reload:
         apply_envoy_config(cfg, dry_run=args.dry_run, staging=use_staging)
     elif failed_hosts:
-        print(f"[WARNING] Certificate issuance failed for: {', '.join(failed_hosts)}", file=sys.stderr)
+        print(f"[WARNING] Certificate issuance or deployment failed for: {', '.join(failed_hosts)}", file=sys.stderr)
         print("[WARNING] Skipping envoy apply due to errors", file=sys.stderr)
         sys.exit(1)
 

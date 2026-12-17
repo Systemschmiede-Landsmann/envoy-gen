@@ -45,6 +45,12 @@ UNIT_PATH    = '/etc/systemd/system/envoy.service'
 # Codenames listed in the envoy install docs
 SUPPORTED_CODENAMES = ['bullseye', 'bookworm', 'trixie', 'focal', 'jammy', 'noble']
 
+# Used when the repository has no suite for the detected codename yet
+CODENAME_FALLBACK = {
+    'trixie': 'bookworm',
+    'noble':  'jammy',
+}
+
 DEFAULT_CONFIG_OUTPUT = '/etc/envoy/envoy.yaml'
 
 DRY_RUN = False
@@ -136,7 +142,33 @@ def resolve_codename(cfg: dict) -> str:
             f"({', '.join(SUPPORTED_CODENAMES)}). "
             "Set envoy.install.apt_codename in config.yaml (e.g. bookworm) to use a compatible repository.")
     info(f"Detected {osr.get('PRETTY_NAME', codename)} — codename: {codename}")
+
+    if repo_has_suite(codename) is False:
+        fallback = CODENAME_FALLBACK.get(codename)
+        if fallback and repo_has_suite(fallback) is not False:
+            warn(f"{REPO_URL} has no '{codename}' suite yet — using '{fallback}' instead")
+            warn(f"Set envoy.install.apt_codename in config.yaml to override")
+            return fallback
+        die(f"{REPO_URL} has no '{codename}' suite — "
+            "set envoy.install.apt_codename in config.yaml to a compatible codename")
     return codename
+
+
+def repo_has_suite(codename: str) -> bool | None:
+    """True/False if dists/<codename>/Release exists, None if it could not be checked."""
+    if not shutil.which('curl'):
+        return None
+    result = subprocess.run(
+        ['curl', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '-m', '15',
+         f"{REPO_URL}/dists/{codename}/Release"],
+        capture_output=True, text=True
+    )
+    code = result.stdout.strip()
+    if code == '200':
+        return True
+    if code == '404':
+        return False
+    return None
 
 
 def install_prerequisites() -> None:
@@ -178,7 +210,17 @@ def install_repo_source(codename: str) -> None:
 
 def install_package() -> None:
     info("Installing envoy package")
-    run(['apt-get', 'update'])
+    if DRY_RUN:
+        run(['apt-get', 'update'])
+        run(['apt-get', 'install', '-y', 'envoy'])
+        return
+    print("    $ apt-get update")
+    if subprocess.run(['apt-get', 'update']).returncode != 0:
+        # a broken source would block every later apt-get update on this host
+        if os.path.isfile(SOURCES_LIST):
+            os.remove(SOURCES_LIST)
+            warn(f"Removed {SOURCES_LIST} again so apt keeps working")
+        die("apt-get update failed — see output above")
     run(['apt-get', 'install', '-y', 'envoy'])
 
 
